@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <link rel="preconnect" href="https://api.openf1.org" crossorigin>
@@ -414,11 +414,11 @@ const CN_LAST = {
   "STROLL":"斯特罗尔", "BOTTAS":"博塔斯", "PEREZ":"佩雷兹", "CRAWFORD":"克劳福德",
   "HERTA":"赫塔", "HIRAKAWA":"平川亮", "ARON":"阿隆", "FORNAROLI":"福纳罗利",
   "VESTI":"维斯蒂", "IWASA":"岩佐步梦", "BROWNING":"布朗宁", "DOOHAN":"杜汉",
-  "DRUGOVICH":"德鲁戈维奇", "SHWARTZMAN":"施瓦茨曼", "周冠宇":"周冠宇"
+  "CAMARA":"卡马拉", "DRUGOVICH":"德鲁戈维奇", "SHWARTZMAN":"施瓦茨曼", "周冠宇":"周冠宇"
 };
 function driverCN(fullName){
   if(!fullName) return "";
-  const last = fullName.trim().split(/\s+/).pop().toUpperCase();
+  const last = fullName.trim().split(/\s+/).pop().normalize("NFD").replace(/\p{M}/gu, "").toUpperCase();
   return CN_LAST[last] || "";
 }
 
@@ -454,6 +454,8 @@ const PHOTO_BY_NUM = {
   41: "racingbulls/arvlin01/2026racingbullsarvlin01right.webp",           // 林德布拉德
   43: "alpine/fracol01/2026alpinefracol01right.webp",                     // 科拉平托
   44: "ferrari/lewham01/2026ferrarilewham01right.webp",                   // 汉密尔顿
+  50: "haas/ryohir01/2026haasryohir01right.webp",
+  51: "haas/rafcam01/2026haasrafcam01right.webp",
   55: "williams/carsai01/2026williamscarsai01right.webp",                 // 塞恩斯
   63: "mercedes/georus01/2026mercedesgeorus01right.webp",                 // 拉塞尔
   77: "cadillac/valbot01/2026cadillacvalbot01right.webp",                 // 博塔斯
@@ -1626,15 +1628,72 @@ function gapCellOf(row){
 function driverOf(meetingKey, num){
   return S.drivers?.[meetingKey]?.[num] || null;
 }
+
+// 积分榜涵盖整季，不能只用最后一站的出赛名单。
+const STANDINGS_FALLBACK_2026 = {
+  22: {name:"Yuki TSUNODA", acronym:"TSU", team:"Racing Bulls", colour:"#6692ff"},
+  31: {name:"Esteban OCON", acronym:"OCO", team:"Haas F1 Team", colour:"#b6babd"},
+  50: {name:"Ryo HIRAKAWA", acronym:"HIR", team:"Haas F1 Team", colour:"#b6babd"},
+  51: {name:"Rafael CAMARA", acronym:"CAM", team:"Haas F1 Team", colour:"#b6babd"},
+};
+
+function standingsDriver(meetingKey, num){
+  const exact = driverOf(meetingKey, num);
+  const records = Object.values(S.drivers || {}).reverse().map(roster => roster?.[num]).filter(Boolean);
+  const cached = cachedDriver(Number(num));
+  const backup = YEAR === 2026 ? STANDINGS_FALLBACK_2026[num] : null;
+  const seasonDriver = exact?.name ? exact : records.find(driver => driver.name);
+  const name = seasonDriver?.name || cached?.full_name || backup?.name;
+  if(!name) return null;
+
+  // 号码若曾换人，头像只从该车手自己的记录补齐。
+  const identity = value => value?.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  const sameDriver = driver => identity(driver.name) === identity(name);
+  const matchingCache = identity(cached?.full_name) === identity(name) ? cached : null;
+  const matchingBackup = backup && sameDriver(backup) ? backup : null;
+  const previousPhoto = records.find(driver => sameDriver(driver) && driver.photo)?.photo;
+  const cachedPhoto = matchingCache?.headshot_url;
+  const official = !backup || sameDriver(backup) ? photoOf(num) : null;
+  const photo = seasonDriver?.photo || previousPhoto || official || cachedPhoto || null;
+  return {
+    number:num, name,
+    acronym:seasonDriver?.acronym || matchingCache?.name_acronym || matchingBackup?.acronym,
+    team:seasonDriver?.team || matchingCache?.team_name || matchingBackup?.team,
+    colour:seasonDriver?.colour || matchingBackup?.colour,
+    photo,
+    photoAlt:[official, previousPhoto, cachedPhoto].find(url => url && url !== photo)
+  };
+}
+
+function avatarColour(colour){
+  return /^#[0-9a-f]{6}$/i.test(colour || "") ? colour : "#7a8296";
+}
 function avatar(d, fallbackText){
   const txt = esc(d?.acronym || fallbackText || "?");
-  const col = d?.colour || "#7a8296";
-  if(d?.photo){
-    const fb = "this.outerHTML='<span class=\\'av\\' style=\\'background:" + col + "\\'>" + txt + "</span>'";
-    return '<img src="' + d.photo + '" alt="' + txt + '" loading="lazy" onerror="' + fb + '">';
+  const col = avatarColour(d?.colour);
+  if(/^https:\/\//i.test(d?.photo || "")){
+    return '<img src="' + esc(d.photo) + '" alt="' + txt + '" loading="lazy" data-avatar-label="' + txt +
+      '" data-avatar-colour="' + col + '" data-avatar-alt="' + esc(d.photoAlt || "") + '">';
   }
   return '<span class="av" style="background:' + col + '">' + txt + '</span>';
 }
+
+document.addEventListener("error", event => {
+  const img = event.target;
+  if(!(img instanceof HTMLImageElement) || !img.hasAttribute("data-avatar-label")) return;
+  const alternate = img.dataset.avatarAlt;
+  if(/^https:\/\//i.test(alternate || "")){
+    delete img.dataset.avatarAlt;
+    img.src = alternate;
+    return;
+  }
+  const fallback = document.createElement("span");
+  fallback.className = "av";
+  fallback.style.backgroundColor = avatarColour(img.dataset.avatarColour);
+  fallback.textContent = img.dataset.avatarLabel;
+  img.replaceWith(fallback);
+}, true);
+
 function driverCell(meetingKey, num){
   const d = driverOf(meetingKey, num);
   if(!d) return '<span class="muted">#' + esc(num) + '</span>';
@@ -1934,8 +1993,8 @@ function renderStandings(){
     const rows = S.ds.slice().sort((a, b) => a.position_current - b.position_current);
     const top = rows[0]?.points_current || 0;
     $("#dsBody").innerHTML = rows.map(r => {
-      const d = driverOf(mk, r.driver_number) || {};
-      const col = d.colour || "#7a8296";
+      const d = standingsDriver(mk, r.driver_number) || {};
+      const col = avatarColour(d.colour);
       const gap = r.points_current - top;
       const w = top > 0 ? Math.max(2, r.points_current / top * 100) : 0;
       const p = r.position_current;
@@ -1943,7 +2002,7 @@ function renderStandings(){
       const cn = driverCN(d.name);
       return `<tr>
         <td class="pos ${cls}">${esc(p)}</td>
-        <td><div class="dr">${avatar(d)}<div>
+        <td><div class="dr">${avatar(d, "#" + r.driver_number)}<div>
             <div class="nm">${cn ? esc(cn) : esc(d.name || "#" + r.driver_number)}${cn ? ` <span class="cd">${esc(d.name)}</span>` : ""}</div>
             <div class="cd">${esc(d.acronym || "")}</div></div></div></td>
         <td class="hide-m"><div class="team" style="border-color:${col}">${esc(teamCN(d.team))}</div></td>
