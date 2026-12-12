@@ -9,7 +9,7 @@
 // 好处：
 //   1) 浏览器只读一个静态文件，秒开，不再打 6 个请求
 //   2) 限流只落在 Actions 这一个 IP 上，用户完全避开 429
-//   3) 每 10 分钟跑一次，数据最多滞后十几分钟
+//   3) 按计划更新；实际时间受 GitHub 排队与上游同步影响
 //
 // 产出：data/f1.json
 
@@ -19,6 +19,43 @@ import path from "node:path";
 const YEAR = Number(process.env.F1_YEAR || 2026);
 const OF1 = "https://api.openf1.org/v1";
 const OUT_FILE = process.env.F1_OUT || "data/f1.json";
+const byYear = OUT_FILE.replace(/f1\.json$/, "f1-" + YEAR + ".json");
+const previous = readPrevious();
+const meta = { ...previous.meta };
+
+function readPrevious() {
+  for (const file of new Set([byYear, OUT_FILE])) {
+    try {
+      const bundle = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (Number(bundle.year) === YEAR) return bundle;
+    } catch (e) {
+      if (e.code !== "ENOENT") console.warn("无法读取上次数据包：" + file, e.message);
+    }
+  }
+  return {};
+}
+function mark(key) { meta[key] = new Date().toISOString(); }
+function mergeResults(oldRows, newRows, allowedKeys) {
+  const group = (rows) => {
+    const bySession = new Map();
+    for (const row of rows) {
+      if (!allowedKeys.has(row.session_key) || row.driver_number == null) continue;
+      if (!bySession.has(row.session_key)) bySession.set(row.session_key, new Map());
+      bySession.get(row.session_key).set(row.driver_number, row);
+    }
+    return bySession;
+  };
+  const merged = group(oldRows);
+  let accepted = false;
+  for (const [key, rows] of group(newRows)) {
+    if (rows.size >= (merged.get(key)?.size || 0)) {
+      merged.set(key, rows);
+      accepted = true;
+    }
+  }
+  return { rows: [...merged.values()].flatMap(rows => [...rows.values()]), accepted };
+}
+
 const UA = { "User-Agent": "Mozilla/5.0 (compatible; f1-prefetch/1.0)" };
 
 // 带重试、带超时、失败原因一定打印出来
@@ -50,9 +87,10 @@ const step = (t) => console.log(`\n── ${t} ──`);
 // ---------- 1) 赛程 ----------
 step("赛程");
 const meetings = await of1(`${OF1}/meetings?year=${YEAR}`);
+const meetingsStatus = lastStatus;
 const sessions = await of1(`${OF1}/sessions?year=${YEAR}`);
 if (!Array.isArray(meetings) || !Array.isArray(sessions)) {
-  if (lastStatus === 401) {
+  if (lastStatus === 401 || meetingsStatus === 401) {
     // 比赛进行中 OpenF1 会锁掉整个 API（返回 401），这是它的正常行为，
     // 不是我们的故障 —— 这种情况不算失败，免得每个比赛周末刷一屏红叉。
     console.log("");
@@ -65,9 +103,15 @@ if (!Array.isArray(meetings) || !Array.isArray(sessions)) {
 }
 console.log(`  meetings ${meetings.length} 站，sessions ${sessions.length} 场`);
 
+if ((!meetings.length || !sessions.length) && previous.meetings?.length && previous.sessions?.length) {
+  console.warn("本轮赛程为空，保留上次完整数据包。");
+  process.exit(0);
+}
+
 // 复刻前端的赛程组装：排除取消的、必须有 Race，按开始时间排序
 const byMeeting = {};
 for (const s of sessions) (byMeeting[s.meeting_key] = byMeeting[s.meeting_key] || []).push(s);
+mark("schedule");
 const realRaces = meetings
   .filter(m => !m.is_cancelled)
   .filter(m => (byMeeting[m.meeting_key] || []).some(s => s.session_name === "Race"))
@@ -83,9 +127,12 @@ console.log(`  有效分站 ${realRaces.length}，其中已完赛 ${past.length}
 // 需要的 key 范围
 const minMk = realRaces.length ? Math.min(...realRaces.map(m => m.meeting_key)) : null;
 const pastKeys = [];
-for (const m of past) {
-  for (const s of (byMeeting[m.meeting_key] || [])) {
-    if (["Race", "Qualifying", "Sprint", "Sprint Qualifying"].includes(s.session_name)) pastKeys.push(s.session_key);
+for (const meeting of realRaces) {
+  for (const session of byMeeting[meeting.meeting_key] || []) {
+    const finished = Date.parse(session.date_end);
+    if (finished <= now && ["Race", "Qualifying", "Sprint", "Sprint Qualifying", "Sprint Shootout"].includes(session.session_name)) {
+      pastKeys.push(session.session_key);
+    }
   }
 }
 const minKey = pastKeys.length ? Math.min(...pastKeys) : null;
@@ -95,10 +142,11 @@ console.log(`  minMk=${minMk}  minKey=${minKey}  champKey=${champKey}`);
 
 // ---------- 2) 车手 ----------
 step("车手");
-let drivers = [];
+let drivers = Array.isArray(previous.drivers) ? previous.drivers : [];
 if (minMk !== null) {
   const raw = await of1(`${OF1}/drivers?meeting_key>=${minMk}`);
-  if (Array.isArray(raw)) {
+  if (Array.isArray(raw) && raw.length) {
+    const fresh = [];
     // 只留本赛季分站 + 同一分站同一车手只留一条（原始响应 1.1 MB，过滤后小很多）
     const mkSet = new Set(realRaces.map(m => m.meeting_key));
     const seen = new Set();
@@ -107,31 +155,55 @@ if (minMk !== null) {
       const k = d.meeting_key + ":" + d.driver_number;
       if (seen.has(k)) continue;
       seen.add(k);
-      drivers.push(d);
+      fresh.push(d);
     }
+    const stale = drivers.filter(d => mkSet.has(d.meeting_key) && !seen.has(d.meeting_key + ":" + d.driver_number));
+    drivers = fresh.concat(stale);
+    if (fresh.length) mark("drivers");
     console.log(`  原始 ${raw.length} 条 → 过滤后 ${drivers.length} 条`);
   } else console.log("  ❌ 车手拿不到");
 }
 
 // ---------- 3) 成绩 ----------
 step("成绩");
-let results = [];
+const priorResults = Array.isArray(previous.results) ? previous.results : [];
+const validKeys = new Set(pastKeys);
+let results = mergeResults(priorResults, [], validKeys).rows;
+let resultsPending = Boolean(pastKeys.length);
+if (results.length && !meta.results && previous.updated) meta.results = previous.updated;
 if (minKey !== null) {
   const r = await of1(`${OF1}/session_result?session_key>=${minKey}`);
-  if (Array.isArray(r)) { results = r; console.log(`  ${r.length} 行`); }
+  if (Array.isArray(r)) {
+    const combined = mergeResults(priorResults, r, validKeys);
+    results = combined.rows;
+    if (combined.accepted) mark("results");
+    resultsPending = !combined.accepted || new Set(results.map(row => row.session_key)).size < validKeys.size;
+    console.log("  保留并合并成绩 " + results.length + " 行");
+  }
   else console.log("  ❌ 成绩拿不到");
 } else console.log("  （还没有已完赛的分站）");
 
 // ---------- 4) 积分榜 ----------
 step("积分榜");
-let champDrivers = [], champTeams = [];
+let champDrivers = Array.isArray(previous.champDrivers) ? previous.champDrivers : [];
+let champTeams = Array.isArray(previous.champTeams) ? previous.champTeams : [];
+const standingsKeys = {
+  drivers: previous.standingsKeys?.drivers ?? (champDrivers.length ? previous.champKey : null),
+  teams: previous.standingsKeys?.teams ?? (champTeams.length ? previous.champKey : null),
+};
+if (champDrivers.length && !meta.champDrivers && previous.updated) meta.champDrivers = previous.updated;
+if (champTeams.length && !meta.champTeams && previous.updated) meta.champTeams = previous.updated;
 if (champKey) {
   const [cd, ct] = await Promise.all([
     of1(`${OF1}/championship_drivers?session_key=${champKey}`),
     of1(`${OF1}/championship_teams?session_key=${champKey}`),
   ]);
-  if (Array.isArray(cd)) champDrivers = cd;
-  if (Array.isArray(ct)) champTeams = ct;
+  if (Array.isArray(cd) && cd.length) {
+    champDrivers = cd; standingsKeys.drivers = champKey; mark("champDrivers");
+  }
+  if (Array.isArray(ct) && ct.length) {
+    champTeams = ct; standingsKeys.teams = champKey; mark("champTeams");
+  }
   console.log(`  车手积分榜 ${champDrivers.length} 行，车队积分榜 ${champTeams.length} 行`);
 }
 
@@ -141,22 +213,26 @@ const out = {
   updated: new Date().toISOString(),
   source: "OpenF1（由 GitHub Actions 预取，非官方项目）",
   year: YEAR,
-  minKey, minMk, champKey,
+  minKey, minMk, champKey, standingsKeys, meta, resultsPending,
   meetings, sessions, drivers, results, champDrivers, champTeams,
 };
 
 fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
 const body = JSON.stringify(out);
-fs.writeFileSync(OUT_FILE, body, "utf8");
+function writeBundle(file) {
+  const temporary = file + ".tmp";
+  fs.writeFileSync(temporary, body, "utf8");
+  fs.renameSync(temporary, file);
+}
+writeBundle(OUT_FILE);
 console.log(`  已写入 ${OUT_FILE}`);
 console.log(`  大小 ${(body.length / 1024).toFixed(0)} KB`);
 
 /* 再按年份归档一份：data/f1-2026.json
    前端支持多赛季，优先读这个按年份命名的文件；
    data/f1.json 继续写一份，是为了兼容早期版本的前端。 */
-const byYear = OUT_FILE.replace(/f1\.json$/, "f1-" + YEAR + ".json");
 if (byYear !== OUT_FILE) {
-  fs.writeFileSync(byYear, body, "utf8");
+  writeBundle(byYear);
   console.log(`  已写入 ${byYear}（按年份归档，前端优先读这个）`);
 }
 console.log(`  meetings ${meetings.length} / sessions ${sessions.length} / drivers ${drivers.length} / results ${results.length} / 积分榜 ${champDrivers.length}+${champTeams.length}`);

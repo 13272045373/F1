@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <link rel="preconnect" href="https://api.openf1.org" crossorigin>
@@ -235,6 +235,8 @@ footer{text-align:center;color:var(--dim2);font-size:11.5px;margin-top:30px;line
   th{padding:6px 4px}
   td{padding:6px 4px}
 }
+.data-status{padding:9px 14px;color:var(--dim2);font-size:12px;line-height:1.6;border-bottom:1px solid #ffffff12}
+#resultsStatus{margin-bottom:10px;border:1px solid #ffffff18;border-radius:10px}
 </style>
 <!-- ICON:BEGIN (由 make-text-icons.mjs 生成，勿手改) -->
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
@@ -289,6 +291,7 @@ footer{text-align:center;color:var(--dim2);font-size:11.5px;margin-top:30px;line
   <section id="tab-standings" class="hide">
     <div class="card">
       <div class="card-h">车手积分榜 <span class="pill" id="dsRound"></span></div>
+    <p class="data-status" id="driversStatus" role="status">等待数据</p>
       <div class="tw"><table>
         <thead><tr><th style="width:52px">名次</th><th>车手</th><th class="hide-m">车队</th><th style="text-align:right">积分</th><th class="hide-m" style="width:110px">差距</th></tr></thead>
         <tbody id="dsBody"><tr><td colspan="5" class="msg">加载中…</td></tr></tbody>
@@ -296,6 +299,7 @@ footer{text-align:center;color:var(--dim2);font-size:11.5px;margin-top:30px;line
     </div>
     <div class="card">
       <div class="card-h">车队积分榜 <span class="pill" id="csRound"></span></div>
+    <p class="data-status" id="teamsStatus" role="status">等待数据</p>
       <div class="tw"><table>
         <thead><tr><th style="width:52px">名次</th><th>车队</th><th style="text-align:right">积分</th><th class="hide-m" style="width:110px">差距</th></tr></thead>
         <tbody id="csBody"><tr><td colspan="4" class="msg">加载中…</td></tr></tbody>
@@ -305,6 +309,7 @@ footer{text-align:center;color:var(--dim2);font-size:11.5px;margin-top:30px;line
 
   <!-- ========== 比赛成绩 ========== -->
   <section id="tab-results" class="hide">
+    <p class="data-status" id="resultsStatus" role="status">等待数据</p>
     <div id="resultsList"><div class="msg">正在获取赛程…</div></div>
     <div id="roundDetail" class="hide"></div>
   </section>
@@ -491,6 +496,54 @@ const dash = v => (v === undefined || v === null || v === "") ? "—" : v;
    请求层（OpenF1 限流约 30 次/分钟）
    ========================================================= */
 const _cache = new Map();
+let loadScope = null;
+let forceResults = false;
+let dataMeta = {};
+const arrayMeta = new WeakMap();
+const SOURCE_NAMES = { openf1: "OpenF1", bundle: "OpenF1 预取包", jolpica: "Jolpica" };
+function markPayload(value, source, at = Date.now()){
+  if(value && typeof value === "object") arrayMeta.set(value, {source, at: Number.isFinite(at) ? at : null});
+  return value;
+}
+function usableMeta(value, fallback, cached = false){
+  const info = arrayMeta.get(value) || fallback;
+  return info ? {...info, cached: cached || Boolean(info.cached)} : {source: null, at: null, cached};
+}
+function checkLoad(){ loadScope?.signal.throwIfAborted(); }
+function loadDelay(ms){
+  const signal = loadScope?.signal;
+  return new Promise((resolve, reject) => {
+    if(signal?.aborted){ reject(signal.reason); return; }
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+    signal?.addEventListener("abort", abort, {once:true});
+  });
+}
+function loadSignal(local){
+  const active = loadScope?.signal;
+  if(!active) return local;
+  if(typeof AbortSignal.any === "function") return AbortSignal.any([local, active]);
+  if(active.aborted) return active;
+  const linked = new AbortController();
+  const abort = signal => {
+    linked.abort(signal.reason);
+    active.removeEventListener("abort", abortActive);
+    local.removeEventListener("abort", abortLocal);
+  };
+  const abortActive = () => abort(active), abortLocal = () => abort(local);
+  active.addEventListener("abort", abortActive, {once:true});
+  local.addEventListener("abort", abortLocal, {once:true});
+  return linked.signal;
+}
+function track(p){
+  const jobs = loadScope?.jobs;
+  if(jobs){
+    jobs.add(p);
+    const clear = () => jobs.delete(p);
+    p.then(clear, clear);
+  }
+  return p;
+}
 const REQ_TIMEOUT = 6000;       // 6 秒。OpenF1 正常 200–900ms；整段挂住时 6 秒足够判定，早失败早降级
 
 /* ---------- 请求节流 ----------
@@ -505,7 +558,7 @@ let _of1Cooldown = 0;           // 429 后的静默截止时间戳
 function of1Slot(){
   const p = _of1Chain.then(async () => {
     const wait = Math.max(OF1_GAP, _of1Cooldown - Date.now());
-    if(wait > 0) await new Promise(x => setTimeout(x, wait));
+    if(wait > 0) await loadDelay(wait);
   });
   _of1Chain = p.catch(() => {});
   return p;
@@ -558,7 +611,7 @@ async function fetchJsonTimeout(url, ms){
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
   try{
-    const r = await fetch(url, { cache: "no-store", signal: ctrl.signal });
+    const r = await fetch(url, { cache: "no-store", signal: loadSignal(ctrl.signal) });
     if(!r.ok) throw new Error("HTTP " + r.status);
     return await r.json();
   }finally{ clearTimeout(timer); }
@@ -569,17 +622,18 @@ function prefetch(){
   if(_pfP) return _pfP;                    // 6 个请求同时来，只发一次
   const errs = [];
   _pfP = (async () => {
-    for(const url of prefetchUrls()){
+    for(const url of new Set(prefetchUrls().map(url => new URL(url, location.href).href))){
       try{
         const j = await fetchJsonTimeout(url, PREFETCH_TIMEOUT);
-        if(!j || !Array.isArray(j.meetings)) throw new Error("内容不对");
+        if(!j || !Array.isArray(j.meetings) || !Array.isArray(j.sessions)) throw new Error("内容不对");
         /* 包里自带年份 —— 对不上就不能用，否则切到 2025 会显示 2026 的数据 */
-        if(j.year != null && Number(j.year) !== YEAR) throw new Error("包里是 " + j.year + " 赛季");
+        if(Number(j.year) !== YEAR) throw new Error("包里是 " + j.year + " 赛季");
         const age = Date.now() - new Date(j.updated).getTime();
         if(!(age < PREFETCH_MAX_AGE)) throw new Error("包太旧（" + Math.round(age / 60000) + " 分钟前）");
         _pfData = j; _pfAt = Date.now();
         return j;
       }catch(e){
+        checkLoad();
         errs.push(url.replace(/^https?:\/\/[^\/]+/, "").slice(0, 40) + " → " +
                   (e.name === "AbortError" ? "超时" : e.message));
       }
@@ -608,15 +662,15 @@ function of1FromBundle(pathStr, b){
   if(p === "/drivers"){
     const n = ge("meeting_key");
     if(n === null || (b.minMk != null && n < b.minMk)) return undefined;
-    return b.drivers.filter(d => d.meeting_key >= n);
+    return (b.drivers || []).filter(d => d.meeting_key >= n);
   }
   if(p === "/session_result"){
     const n = ge("session_key");
     if(n === null || (b.minKey != null && n < b.minKey)) return undefined;
-    return b.results.filter(r => r.session_key >= n);
+    return (b.results || []).filter(r => r.session_key >= n);
   }
-  if(p === "/championship_drivers") return eq("session_key") === b.champKey ? b.champDrivers : undefined;
-  if(p === "/championship_teams")   return eq("session_key") === b.champKey ? b.champTeams   : undefined;
+  if(p === "/championship_drivers") return eq("session_key") === (b.standingsKeys?.drivers ?? b.champKey) ? b.champDrivers : undefined;
+  if(p === "/championship_teams") return eq("session_key") === (b.standingsKeys?.teams ?? b.champKey) ? b.champTeams : undefined;
   return undefined;
 }
 
@@ -645,11 +699,13 @@ function of1(path, retries = 2){
     for(let i = 0; i <= retries; i++){
       await of1Slot();        // 排队 + 节流，避免触发 429
       // 用 AbortController 加超时：网络卡住时会中断并重试，不会一直挂着
+      checkLoad();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
       try{
-        const r = await fetch(url, { signal: ctrl.signal });
+        const r = await fetch(url, { cache: forceResults ? "no-store" : "default", signal: loadSignal(ctrl.signal) });
         clearTimeout(timer);
+        checkLoad();
         /* 401/403/404 重试也没用（OpenF1 比赛期间锁站正是 401）。
            以前这几种也重试，白等 1.5s+3s —— 这是"比赛后打开变慢"的主因之一。 */
         if(r.status === 401 || r.status === 403 || r.status === 404){
@@ -661,26 +717,27 @@ function of1(path, retries = 2){
           const cool = ra > 0 ? Math.min(ra * 1000, 20000) : 6000;
           _of1Cooldown = Date.now() + cool;     // 让后面排队的请求一起等，别再撞
           if(i === 0){
-            await new Promise(x => setTimeout(x, cool));
+            await loadDelay(cool);
             continue;
           }
           throw Object.assign(new Error("接口限流（HTTP 429）"), { noRetry: true });
         }
         if(r.status >= 500){
-          if(i < retries){ await new Promise(x => setTimeout(x, 800 * (i + 1))); continue; }
+          if(i < retries){ await loadDelay(800 * (i + 1)); continue; }
           throw new Error("服务端错误（HTTP " + r.status + "）");
         }
         if(!r.ok) throw Object.assign(new Error("HTTP " + r.status), { noRetry: true });
-        return await r.json();
+        return markPayload(await r.json(), "openf1");
       }catch(e){
         clearTimeout(timer);
+        checkLoad();
         /* noRetry（401/403/404/429）一次都不重试 */
         if(e && e.noRetry){ _cache.delete(url); throw e; }
         /* 连接超时/被中断 = 服务端根本没应答（实测 OpenF1 的 /v1 会整段挂住）。
            这种情况重试两轮只是把 6 秒拖成 18 秒，只给一次机会，早点降级到备用源。 */
         const maxTry = (e && (e.name === "AbortError" || e.name === "TimeoutError")) ? 1 : retries;
         if(i >= maxTry){ _cache.delete(url); throw e; }
-        await new Promise(x => setTimeout(x, 800 * (i + 1)));
+        await loadDelay(800 * (i + 1));
       }
     }
     };
@@ -691,15 +748,19 @@ function of1(path, retries = 2){
     try{
       return await direct();
     }catch(e){
+      checkLoad();
       if(fromBundle !== undefined){
         console.warn("[F1助手] " + path + " 直连失败，退回预取包：" + e.message);
-        return fromBundle;
+        const key = path.startsWith("/session_result") ? "results"
+          : path.startsWith("/championship_drivers") ? "champDrivers" : "champTeams";
+        const at = b.meta ? b.meta[key] : b.updated;
+        return markPayload(fromBundle, "bundle", Date.parse(at));
       }
       throw e;
     }
   })();
   _cache.set(url, { t: Date.now(), p });
-  return p;
+  return track(p);
 }
 
 /* =========================================================
@@ -722,37 +783,40 @@ function jolGet(path, retries = 2){
   if(hit && Date.now() - hit.t < CACHE_TTL) return hit.p;
   const p = (async () => {
     for(let i = 0; i <= retries; i++){
+      checkLoad();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), REQ_TIMEOUT);
       try{
-        const r = await fetch(url, { signal: ctrl.signal });
+        const r = await fetch(url, { cache: forceResults ? "no-store" : "default", signal: loadSignal(ctrl.signal) });
         clearTimeout(timer);
+        checkLoad();
         if(r.status === 400 || r.status === 404){
           throw Object.assign(new Error("HTTP " + r.status), { noRetry: true });
         }
         if(r.status === 429){
           if(i === 0){
             const ra = parseInt(r.headers.get("retry-after") || "0", 10);
-            await new Promise(x => setTimeout(x, ra > 0 ? Math.min(ra * 1000, 15000) : 4000));
+            await loadDelay(ra > 0 ? Math.min(ra * 1000, 15000) : 4000);
             continue;
           }
           throw Object.assign(new Error("Jolpica 限流（HTTP 429）"), { noRetry: true });
         }
         if(r.status >= 500){
-          if(i < retries){ await new Promise(x => setTimeout(x, 700 * (i + 1))); continue; }
+          if(i < retries){ await loadDelay(700 * (i + 1)); continue; }
           throw new Error("Jolpica 服务端错误（HTTP " + r.status + "）");
         }
         if(!r.ok) throw Object.assign(new Error("HTTP " + r.status), { noRetry: true });
         return await r.json();
       }catch(e){
         clearTimeout(timer);
+        checkLoad();
         if((e && e.noRetry) || i >= retries){ _cache.delete(url); throw e; }
-        await new Promise(x => setTimeout(x, 700 * (i + 1)));
+        await loadDelay(700 * (i + 1));
       }
     }
   })();
   _cache.set(url, { t: Date.now(), p });
-  return p;
+  return track(p);
 }
 
 /* Jolpica 分页有坑：limit 上限 100，而 offset 是按「返回行数」算的，
@@ -783,10 +847,10 @@ async function jolPaged(path, key, maxPages = 16){
   const jobs = [];
   for(let p = 1; p < pages; p++) jobs.push(p);
   const results = await Promise.all(jobs.map((p, i) =>
-    new Promise(res => setTimeout(res, i * 120))
+    loadDelay(i * 120)
       .then(() => jolGet(`${path}${sep}limit=100&offset=${p * 100}`))
       .then(flat)
-      .catch(() => ({ total: 0, rows: [] }))
+      .catch(e => { checkLoad(); throw e; })
   ));
   for(const r of results) out.push(...r.rows);
   return out;
@@ -886,6 +950,7 @@ function saveSnapshot(){
   try{
     localStorage.setItem(LSK() + "_snap", JSON.stringify({
       at: Date.now(),
+      meta: dataMeta,
       races: S.races,
       results: S.results,
       quali: S.quali,
@@ -921,6 +986,7 @@ function applySnapshot(s){
   S.standingsRound   = (s.standingsRound === undefined)   ? null : s.standingsRound;
   S.standingsMeeting = (s.standingsMeeting === undefined) ? null : s.standingsMeeting;
   S.cachedAt = s.at;
+  dataMeta = Object.fromEntries(Object.entries(s.meta || {}).map(([key, info]) => [key, {...info, cached:true}]));
   S.source = "cache";
   S.failed = [];
   /* 车手信息不在快照里（太大），从 _store.drivers 重建。
@@ -967,81 +1033,6 @@ const S = {
    ========================================================= */
 function sessionNameOf(s){ return s.session_name; }
 
-/* =========================================================
-   官方数据补齐
-   ---------------------------------------------------------
-   F1 官方计时数据（livetiming.formula1.com）数据最全、没有任何限流，
-   但它【没有 CORS】，浏览器里的静态页面调不到。
-   所以由一个 GitHub Action 在服务端抓下来、存成仓库里的静态 JSON，
-   前端再从 raw.githubusercontent.com 读（raw 是有 CORS 的）。
-
-   这里只做【补缺】：OpenF1 / Jolpica 已经取到的场次一律不动，
-   只把「已经跑完但上游还没同步」的场次补上。
-   ========================================================= */
-const OFFICIAL_JSON = "https://raw.githubusercontent.com/13272045373/F1/main/data/f1.json";
-const OFFICIAL_TTL  = 10 * 60 * 1000;
-let _officialCache = { at: 0, data: null };
-
-async function fillFromOfficial(){
-  /* 这个方案已废弃：F1 官方 CDN 会 403 拒绝云服务器 IP（2026-10-03 实测），
-     而且 data/f1.json 现在装的是「OpenF1 预取包」，结构完全不同。
-     保留函数但直接返回 —— 否则它还会去请求一次 raw.githubusercontent，
-     那个域名没超时会挂死整个加载。 */
-  return 0;
-  /* eslint-disable no-unreachable */
-  try{
-    if(!_officialCache.data || (Date.now() - _officialCache.at) > OFFICIAL_TTL){
-      const r = await fetch(OFFICIAL_JSON, { cache: "no-store" });
-      if(!r.ok) return 0;
-      const j = await r.json();
-      if(!j || !j.sessions) return 0;
-      _officialCache = { at: Date.now(), data: j };
-    }
-    const sessions = _officialCache.data.sessions;
-    let filled = 0;
-
-    for(const rc of S.races){
-      for(const kind of ["quali", "sprint"]){
-        const key = rc.sessions[kind];
-        if(!key) continue;
-        const bucket = kind === "quali" ? S.quali : S.sprint;
-        if(bucket[rc.round] && bucket[rc.round].length) continue;   // 已有数据，不覆盖
-        const s = sessions[String(key)];
-        if(!s || !Array.isArray(s.results) || !s.results.length) continue;
-
-        /* 顺带补车手信息：官方 DriverList 有全名/缩写/车队/配色/头像。
-           本地那份是按分站分桶的，刚跑完的这一站可能还没有。 */
-        const bk = S.drivers[rc.meeting_key] = S.drivers[rc.meeting_key] || {};
-        for(const x of s.results){
-          if(!x.number || bk[x.number]) continue;
-          bk[x.number] = {
-            number: x.number,
-            name: x.name,
-            acronym: x.tla || "",
-            team: x.team || "",
-            colour: x.colour ? "#" + x.colour : "#888888",
-            photo: photoOf(x.number) || x.photo || null,
-            country: null
-          };
-        }
-
-        bucket[rc.round] = s.results.map(x => ({
-          driver_number: x.number,
-          position: x.position,
-          duration: x.bestLapSec != null ? [x.bestLapSec] : [],   // 排位表取数组里最后一个数字
-          number_of_laps: x.laps,
-          _official: true
-        }));
-        filled++;
-      }
-    }
-    if(filled) console.log("[F1助手] 用官方数据补齐了 " + filled + " 个阶段");
-    return filled;
-  }catch(e){
-    console.warn("[F1助手] 官方数据补齐失败（不影响其他功能）：", e.message);
-    return 0;
-  }
-}
 
 /* 说明：所有请求都是「串行」的话，5 个请求 × 2.3 秒延迟 ≈ 11 秒。
    实测 openf1.org 单次响应约 2.3s，且响应体大小对耗时影响不大，
@@ -1165,10 +1156,10 @@ async function loadAll(onProgress, onScheduleReady){
 
   // 需要哪些 session（已完赛的排位/冲刺/正赛）
   const pastKeys = [];
-  for(const r of past){
-    // 四个阶段都要取。顺序按比赛周末的时间先后。
-    for(const k of ["sprintq","quali","sprint","race"]){
-      if(r.sessions[k]) pastKeys.push({ round: r.round, kind: k, key: r.sessions[k] });
+  for(const r of S.races){
+    for(const kind of ["sprintq", "quali", "sprint", "race"]){
+      const end = sessionEndMs(r, kind);
+      if(r.sessions[kind] && end && end <= now) pastKeys.push({round:r.round, kind, key:r.sessions[kind]});
     }
   }
   const minKey  = pastKeys.length ? Math.min(...pastKeys.map(x => x.key)) : null;
@@ -1177,18 +1168,19 @@ async function loadAll(onProgress, onScheduleReady){
 
   /* 成绩表也做本地缓存：10 分钟内重开页面不用再拉（这是整季数据，几百 KB）。
      并且单独特判失败 —— 以前它一挂，整个 loadAll 就完蛋，白白降级到慢的备用源。 */
-  const needR = !(_store.result && _store.resultAt && (Date.now() - _store.resultAt) < RESULT_TTL);
+  const needR = forceResults || !(_store.result && _store.resultAt && (Date.now() - _store.resultAt) < RESULT_TTL);
   const rowsP = (minKey === null)
     ? Promise.resolve(null)
     : (needR
         ? of1(`/session_result?session_key>=${minKey}`).catch(e => {
+            checkLoad();
             if(_store.result){ console.warn("[F1助手] 成绩取数失败，改用本地缓存：", e.message); return _store.result; }
             throw e;
           })
         : Promise.resolve(_store.result));
 
   const [fullDrivers, rows, champ] = await Promise.all([
-    (needD && minMk !== null) ? of1(`/drivers?meeting_key>=${minMk}`) : Promise.resolve(null),
+    (needD && minMk !== null) ? of1(`/drivers?meeting_key>=${minMk}`).catch(() => { checkLoad(); return null; }) : Promise.resolve(null),
     rowsP,
     champKey
       ? Promise.allSettled([
@@ -1198,16 +1190,38 @@ async function loadAll(onProgress, onScheduleReady){
       : Promise.resolve([{ status:"fulfilled", value:[] }, { status:"fulfilled", value:[] }])
   ]);
 
-  /* 缓存成绩，但要防体积：整季数据会长到几百 KB，localStorage 有上限 */
-  if(rows && needR){
-    const packed = JSON.stringify(rows);
-    if(packed.length < 1500000){
-      _store.result = rows;
-      _store.resultAt = Date.now();
-      saveStore();
-    } else {
-      console.warn("[F1助手] 成绩数据过大（" + Math.round(packed.length / 1024) + " KB），本次不写本地缓存");
+  checkLoad();
+  let visibleRows = rows;
+  const incoming = rows && arrayMeta.get(rows);
+  if(incoming && rows.length && (incoming.at ?? 0) >= (_store.resultMeta?.at ?? 0)){
+    dataMeta.results = usableMeta(rows);
+    const byKey = new Map();
+    for(const row of _store.result || []){
+      if(!byKey.has(row.session_key)) byKey.set(row.session_key, []);
+      byKey.get(row.session_key).push(row);
     }
+    const fetched = new Map();
+    for(const row of rows){
+      if(!fetched.has(row.session_key)) fetched.set(row.session_key, []);
+      fetched.get(row.session_key).push(row);
+    }
+    for(const [key, group] of fetched){
+      if(group.length >= (byKey.get(key)?.length || 0)) byKey.set(key, group);
+    }
+    const merged = [...byKey.values()].flat();
+    visibleRows = merged;
+    if([...byKey].some(([key, group]) => fetched.get(key) !== group))
+      dataMeta.results = {...dataMeta.results, mixed:true};
+    const grouped = JSON.stringify(merged);
+    if(grouped.length < 1500000){
+      _store.result = merged;
+      _store.resultMeta = dataMeta.results;
+      if(incoming.source === "openf1") _store.resultAt = incoming.at;
+      saveStore();
+    }
+  } else if(_store.result?.length) {
+    visibleRows = _store.result;
+    dataMeta.results = usableMeta(_store.result, _store.resultMeta, true);
   }
 
   P(3, 3, "整理数据");
@@ -1251,9 +1265,9 @@ async function loadAll(onProgress, onScheduleReady){
   // ---- 成绩 ----
   S.results = {}; S.quali = {}; S.sprint = {}; S.sprintq = {};
   S.failed = [];
-  if(rows){
+  if(visibleRows){
     const byKey = {};
-    for(const r of rows) (byKey[r.session_key] = byKey[r.session_key] || []).push(r);
+    for(const r of visibleRows) (byKey[r.session_key] = byKey[r.session_key] || []).push(r);
     /* 归类范围必须是「所有分站」，不能只用已完赛的 pastKeys。
        past 是按正赛(周日)结束时间筛的，而排位赛在周六 ——
        周六排位刚跑完时这一站的 raceEnd 还没到，整站落在 past 之外，
@@ -1281,6 +1295,8 @@ async function loadAll(onProgress, onScheduleReady){
   S.ds = []; S.cs = [];
   if(champ && champ[0] && champ[0].status === "fulfilled") S.ds = champ[0].value || [];
   if(champ && champ[1] && champ[1].status === "fulfilled") S.cs = champ[1].value || [];
+  if(S.ds.length) dataMeta.drivers = usableMeta(S.ds);
+  if(S.cs.length) dataMeta.teams = usableMeta(S.cs);
   if(lastPast){
     S.standingsRound = lastPast.round;
     S.standingsMeeting = lastPast.meeting_key;
@@ -1288,7 +1304,6 @@ async function loadAll(onProgress, onScheduleReady){
 
   S.source = "openf1";
   S.cachedAt = null;
-  saveSnapshot();
   S.loaded = true;
   return past.length;
 }
@@ -1431,9 +1446,9 @@ async function loadFromJolpica(onProgress){
   /* ---- 2. 成绩（整季翻页拉）---- */
   P(2, 3, "备用源：获取成绩");
   const [raceRows, qualiRows, sprintRows] = await Promise.all([
-    jolPaged(`/${YEAR}/results.json`,    "Results"),
-    jolPaged(`/${YEAR}/qualifying.json`, "QualifyingResults"),
-    jolPaged(`/${YEAR}/sprint.json`,     "SprintResults")
+    track(jolPaged(`/${YEAR}/results.json`,    "Results")),
+    track(jolPaged(`/${YEAR}/qualifying.json`, "QualifyingResults")),
+    track(jolPaged(`/${YEAR}/sprint.json`,     "SprintResults"))
   ]);
 
   /* ---- 3. 积分榜 ---- */
@@ -1570,9 +1585,14 @@ async function loadFromJolpica(onProgress){
   S.standingsRound   = lastDone;
   S.standingsMeeting = lastDone;
 
+  checkLoad();
+  const fallbackMeta = {source:"jolpica", at:Date.now()};
+  if(Object.keys(S.results).length || Object.keys(S.quali).length || Object.keys(S.sprint).length)
+    dataMeta.results = fallbackMeta;
+  if(S.ds.length) dataMeta.drivers = fallbackMeta;
+  if(S.cs.length) dataMeta.teams = fallbackMeta;
   S.source = "jolpica";
   S.cachedAt = null;
-  saveSnapshot();
   S.loaded = true;
   return doneRounds.length;
 }
@@ -2123,10 +2143,12 @@ function stageBlocks(r, round, mk){
     }).join("");
 }
 
-function showRound(round){
+let openedRound = null;
+function showRound(round, scroll = true){
   const r = S.races.find(x => x.round === round);
   if(!r) return;
   const mk = r.meeting_key;
+  openedRound = round;
 
   $("#resultsList").classList.add("hide");
   const d = $("#roundDetail");
@@ -2144,10 +2166,11 @@ function showRound(round){
     ${stageBlocks(r, round, mk)}`;
 
   $("#backBtn").onclick = () => {
+    openedRound = null;
     d.classList.add("hide");
     $("#resultsList").classList.remove("hide");
   };
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  if(scroll) window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
 /* =========================================================
@@ -2181,102 +2204,163 @@ function renderYearSwitcher(){
   if(st) st.textContent = YEAR + " 赛季赛程";
 }
 
-async function setYear(y){
-  if(y < SEASON_MIN || y > seasonMax() || y === YEAR) return;
-  console.log("[F1助手] 切换赛季：" + YEAR + " → " + y);
-  YEAR = y;
-  try{ localStorage.setItem(YEAR_KEY, String(y)); }catch(e){}
+let wantedYear = YEAR;
+let loadRevision = 0;
+let loadQueue = Promise.resolve();
 
-  _cache.clear();                              // 内存请求缓存
-  _pfData = null; _pfAt = 0; _pfWarned = false; // 预取包（要按新年份重读）
-
-  // 只重置数据字段，不动 S 的结构
-  S.races = []; S.drivers = {};
-  S.results = {}; S.quali = {}; S.sprint = {}; S.sprintq = {};
-  S.ds = []; S.cs = []; S.failed = [];
-  S.loaded = false; S.source = null;
-  S.standingsRound = null; S.standingsMeeting = null;
-
-  // 先清空内存缓存，再读新年份的本地缓存（每个赛季各存各的键）
-  clearStore();
-  loadStore();
-
-  renderYearSwitcher();
-  await boot(true);
+function setYear(y){
+  if(y < SEASON_MIN || y > seasonMax() || y === wantedYear) return;
+  wantedYear = y;
+  return boot(false);
 }
 
-async function boot(force){
-  /* 点「刷新数据」时必须把本地缓存的 TTL 也清掉。
-     以前只清内存缓存，赛程仍走 3 天的 localStorage 缓存 →
-     刚跑完的排位赛成绩永远刷不出来。 */
-  if(force){
-    _cache.clear(); S.loaded = false; S.source = null;
-    _store.meetingsAt = 0; _store.sessionsAt = 0; _store.driversAt = 0;
-  }
-  const bar = txt => {
-    $("#raceList").innerHTML = `<div class="msg">${esc(txt)}</div>`;
-    $("#resultsList").innerHTML = `<div class="msg">${esc(txt)}</div>`;
-  };
-  const progress = (d, total, label) => {
-    $("#prog").textContent = `加载中 ${Math.round(d / total * 100)}%`;
-    bar(`正在${label || "获取数据"}…`);
-  };
-  // 赛程一拿到就先渲染出来，用户不用干等后面的数据
-  const onScheduleReady = () => { renderSeason(); renderResultsList(); };
-
-  try{
-    if(!S.loaded){
-      bar("正在获取赛程…");
-      try{
-        await loadAll(progress, onScheduleReady);
-      }catch(e1){
-        /* OpenF1 挂了。最常见的不是网络问题，而是比赛进行期间它把整个 API
-           锁掉（401 "Live F1 session in progress"）—— 而那正好是用户最想
-           查成绩的时候。所以不能直接报错，要换备用源。 */
-        console.warn("[F1助手] OpenF1 失败，切换备用源：", e1.message);
-        bar("主数据源不可用，正在切换备用源…");
-        try{
-          await loadFromJolpica(progress);
-        }catch(e2){
-          console.warn("[F1助手] Jolpica 也失败，退回本地缓存：", e2.message);
-          const snap = loadSnapshot();
-          if(!snap) throw e1;                 // 三个都没有，才真的没辙
-          applySnapshot(snap);
-          bar("两个数据源都连不上，正在显示本地缓存…");
-        }
+function boot(force){
+  const revision = ++loadRevision;
+  const year = wantedYear;
+  loadScope?.controller.abort();
+  const execute = async () => {
+    if(revision !== loadRevision) return;
+    if(year !== YEAR){
+      YEAR = year;
+      try{ localStorage.setItem(YEAR_KEY, String(year)); }catch(e){}
+      Object.assign(S, {races:[], drivers:{}, results:{}, quali:{}, sprint:{}, sprintq:{},
+        ds:[], cs:[], failed:[], loaded:false, source:null, standingsRound:null, standingsMeeting:null});
+      dataMeta = {};
+      clearStore();
+      loadStore();
+      openedRound = null;
+      $("#roundDetail").classList.add("hide");
+      $("#resultsList").classList.remove("hide");
+      renderYearSwitcher();
+      renderStandings();
+      $("#resultsStatus").textContent = "正在获取本赛季数据…";
+      $("#driversStatus").textContent = "正在获取本赛季数据…";
+      $("#teamsStatus").textContent = "正在获取本赛季数据…";
+      $("#stamp").textContent = "";
+    }
+    _cache.clear();
+    _pfData = null; _pfAt = 0; _pfWarned = false;
+    const controller = new AbortController();
+    const scope = {controller, signal:controller.signal, jobs:new Set()};
+    loadScope = scope;
+    forceResults = force;
+    const button = $("#refresh");
+    button.disabled = true; button.textContent = "刷新中…";
+    try {
+      await loadPage(force);
+    } finally {
+      // YEAR 和 S 只在旧任务及其分支全部结束后才能交给新赛季。
+      while(scope.jobs.size) await Promise.allSettled([...scope.jobs]);
+      loadScope = null;
+      forceResults = false;
+      if(revision === loadRevision){
+        button.disabled = false; button.textContent = "刷新数据";
       }
     }
-    // 上游还没同步的场次，用官方数据补上（读不到就跳过，不影响其他功能）
-    try{ await fillFromOfficial(); }catch(e){}
+  };
+  loadQueue = loadQueue.then(execute, execute);
+  return loadQueue;
+}
 
-    bar("正在整理数据…");
-    renderSeason();
-    renderResultsList();
-    renderStandings();
-    const ts = $("#stamp");
-    if(ts) ts.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+function formatDataStatus(info, hasRows, pending = false){
+  const parts = [];
+  if(info?.source) parts.push(SOURCE_NAMES[info.source] || info.source);
+  if(info?.at) parts.push("最后成功更新 " + new Date(info.at).toLocaleString("zh-CN",
+    {timeZone:"Asia/Shanghai", hour12:false}) + "（北京时间）");
+  else if(hasRows) parts.push("更新时间未记录");
+  if(S.source === "cache" || navigator.onLine === false) parts.push("离线／本机快照");
+  else if(info?.cached) parts.push("缓存");
+  if(info?.mixed) parts.push("含沿用成绩");
+  if(pending || !hasRows) parts.push("待同步");
+  return parts.join(" · ");
+}
+
+function renderDataStatus(){
+  const maps = {sprintq:S.sprintq, quali:S.quali, sprint:S.sprint, race:S.results};
+  const pending = S.races.some(r => Object.entries(maps).some(([kind, rows]) => {
+    const end = sessionEndMs(r, kind);
+    return hasStage(r, kind) && end && end <= Date.now() && !rows?.[r.round]?.length;
+  }));
+  const results = Object.values(maps).some(group => Object.keys(group || {}).length);
+  $("#resultsStatus").textContent = formatDataStatus(dataMeta.results, results, pending);
+  $("#driversStatus").textContent = formatDataStatus(dataMeta.drivers, S.ds.length > 0);
+  $("#teamsStatus").textContent = formatDataStatus(dataMeta.teams, S.cs.length > 0);
+  $("#stamp").textContent = dataMeta.results?.at ? "已载入成绩" : "查看赛程";
+}
+
+async function loadPage(force){
+  const previous = loadSnapshot();
+  if(!S.races.length && previous){
+    applySnapshot(previous);
+    renderSeason(); renderResultsList(); renderStandings(); renderDataStatus();
+  }
+  if(force){
+    _store.meetingsAt = 0; _store.sessionsAt = 0; _store.driversAt = 0;
+  }
+  const bar = message => {
+    $("#prog").textContent = message;
+    if(!S.races.length){
+      $("#raceList").textContent = message;
+      $("#resultsList").textContent = message;
+    }
+  };
+  const progress = (done, total, label) => {
+    if(!loadScope.signal.aborted) bar((label || "加载中") + " · " + Math.round(done / total * 100) + "%");
+  };
+  const onScheduleReady = () => {
+    if(!loadScope.signal.aborted && !previous){ renderSeason(); }
+  };
+  try{
+    bar("正在更新赛程和成绩…");
+    try{
+      await loadAll(progress, onScheduleReady);
+    }catch(primary){
+      checkLoad();
+      bar("主数据源不可用，正在切换备用源…");
+      try{ await loadFromJolpica(progress); }
+      catch(secondary){
+        checkLoad();
+        if(!previous) throw primary;
+        applySnapshot(previous);
+      }
+    }
+    checkLoad();
+    if(previous && S.source !== "cache"){
+      for(const key of ["results","quali","sprint","sprintq"]){
+        const allowed = new Map(S.races.map(r => [String(r.round), r]));
+        const former = new Map(previous.races.map(r => [String(r.round), r]));
+        for(const [round, rows] of Object.entries(previous[key] || {})){
+          const currentRace = allowed.get(round), oldRace = former.get(round);
+          if(!currentRace || !oldRace || currentRace.date !== oldRace.date || currentRace.name !== oldRace.name) continue;
+          if(rows.length > (S[key][round]?.length || 0)){
+            S[key][round] = rows;
+            dataMeta.results = {...(dataMeta.results || previous.meta?.results), cached:true, mixed:true};
+          }
+        }
+      }
+      let reusedStandings = false;
+      if(!S.ds.length && previous.ds?.length){
+        S.ds = previous.ds; dataMeta.drivers = {...previous.meta?.drivers, cached:true}; reusedStandings = true;
+      }
+      if(!S.cs.length && previous.cs?.length){
+        S.cs = previous.cs; dataMeta.teams = {...previous.meta?.teams, cached:true}; reusedStandings = true;
+      }
+      if(reusedStandings){ S.standingsRound = null; S.standingsMeeting = null; }
+    }
+    renderSeason(); renderResultsList(); renderStandings(); renderDataStatus();
+    if(openedRound !== null) showRound(openedRound, false);
+    if(S.source !== "cache") saveSnapshot();
   }catch(e){
-    const m = `<div class="msg err">数据加载失败：${esc(e.message)}<br><br>
-      OpenF1 在 F1 比赛进行期间会锁站（属正常现象），此时备用源也会被尝试；
-      若已过比赛时段，请等 1 分钟后点「刷新数据」重试。</div>`;
-    $("#raceList").innerHTML = m;
-    $("#resultsList").innerHTML = m;
+    if(loadScope.signal.aborted) return;
+    bar("数据加载失败：" + e.message);
     console.error(e);
   }
 }
 
-$("#refresh").onclick = async () => {
-  const b = $("#refresh");
-  b.disabled = true; b.textContent = "刷新中…";
-  await boot(true);
-  b.disabled = false; b.textContent = "刷新数据";
-};
-
-/* 顶栏赛季切换 */
-document.getElementById("yPrev").onclick = function(){ setYear(YEAR - 1); };
-document.getElementById("yNext").onclick = function(){ setYear(YEAR + 1); };
+$("#refresh").onclick = () => boot(true);
+document.getElementById("yPrev").onclick = () => setYear(wantedYear - 1);
+document.getElementById("yNext").onclick = () => setYear(wantedYear + 1);
 renderYearSwitcher();
-
 boot(false);
 
 /* =========================================================
